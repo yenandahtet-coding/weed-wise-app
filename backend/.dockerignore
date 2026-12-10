@@ -1,0 +1,14 @@
+venv/
+.venv/
+__pycache__/
+*.py[cod]
+.env
+.env.*
+tests/
+test_gemini.py
+test_inference.py
+ai_model/train_yolo.py
+ai_model/validate_dataset.py
+ai_model/runs/weed_detection/*.png
+ai_model/runs/weed_detection/*.jpg
+ai_model/runs/weed_detection/*.csv
