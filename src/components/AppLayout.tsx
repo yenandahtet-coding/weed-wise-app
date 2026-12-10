@@ -15,6 +15,7 @@ import {
 } from "lucide-react";
 import { useI18n, type Lang } from "@/lib/i18n";
 import { useAuth } from "@/lib/auth";
+import { updateUserProfile } from "@/lib/firebaseService";
 import { Button } from "@/components/ui/button";
 import {
   DropdownMenu,
@@ -28,10 +29,20 @@ import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 
 export function AppLayout({ children }: { children: ReactNode }) {
   const { t, lang, setLang } = useI18n();
-  const { user, logout } = useAuth();
+  const { user, logout, updateUser } = useAuth();
   const navigate = useNavigate();
+
+  const handleLanguageChange = async (nextLang: Lang) => {
+    setLang(nextLang);
+    if (user) {
+      updateUser({ preferredLanguage: nextLang });
+      updateUserProfile(user.id, { preferredLanguage: nextLang }).catch(() => {});
+    }
+  };
   const pathname = useRouterState({ select: (s) => s.location.pathname });
-  const [isOnline, setIsOnline] = useState(typeof navigator !== "undefined" ? navigator.onLine : true);
+  const [isOnline, setIsOnline] = useState(
+    typeof navigator !== "undefined" ? navigator.onLine : true,
+  );
 
   useEffect(() => {
     const handleOnline = () => setIsOnline(true);
@@ -55,8 +66,8 @@ export function AppLayout({ children }: { children: ReactNode }) {
 
   const currentTitle = nav.find((n) => pathname.startsWith(n.to))?.label || t("dashboard");
 
-  const handleLogout = () => {
-    logout();
+  const handleLogout = async () => {
+    await logout();
     navigate({ to: "/login" });
   };
 
@@ -75,7 +86,8 @@ export function AppLayout({ children }: { children: ReactNode }) {
         </div>
         <nav className="flex-1 space-y-1 p-3">
           {nav.map((item) => {
-            const active = pathname === item.to || (item.to !== "/dashboard" && pathname.startsWith(item.to));
+            const active =
+              pathname === item.to || (item.to !== "/dashboard" && pathname.startsWith(item.to));
             const Icon = item.icon;
             return (
               <Link
@@ -109,7 +121,10 @@ export function AppLayout({ children }: { children: ReactNode }) {
         {!isOnline && (
           <div className="bg-amber-500 text-amber-950 px-4 py-1.5 text-xs font-semibold flex items-center justify-center gap-2 shadow-sm animate-in fade-in">
             <WifiOff className="h-3.5 w-3.5" />
-            <span>You are currently offline. Real-time AI detection and syncing require an active internet connection.</span>
+            <span>
+              You are currently offline. Real-time AI detection and syncing require an active
+              internet connection.
+            </span>
           </div>
         )}
         {/* Header */}
@@ -127,34 +142,63 @@ export function AppLayout({ children }: { children: ReactNode }) {
               </Button>
             </DropdownMenuTrigger>
             <DropdownMenuContent align="end">
-              <DropdownMenuItem onClick={() => setLang("en" as Lang)} className={lang === "en" ? "font-semibold" : ""}>
+              <DropdownMenuItem
+                onClick={() => handleLanguageChange("en")}
+                className={lang === "en" ? "font-semibold" : ""}
+              >
                 English
               </DropdownMenuItem>
-              <DropdownMenuItem onClick={() => setLang("my" as Lang)} className={lang === "my" ? "font-semibold" : ""}>
+              <DropdownMenuItem
+                onClick={() => handleLanguageChange("my")}
+                className={lang === "my" ? "font-semibold" : ""}
+              >
                 မြန်မာ
               </DropdownMenuItem>
             </DropdownMenuContent>
           </DropdownMenu>
-          <Button variant="ghost" size="icon" aria-label="notifications" className="relative">
-            <Bell className="h-4 w-4" />
-            <span className="absolute right-2 top-2 h-1.5 w-1.5 rounded-full bg-primary" />
-          </Button>
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <Button variant="ghost" size="icon" aria-label="notifications" className="relative">
+                <Bell className="h-4 w-4" />
+                {user?.notifications?.detection && (
+                  <span className="absolute right-2 top-2 h-1.5 w-1.5 rounded-full bg-primary" />
+                )}
+              </Button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="end" className="w-64">
+              <DropdownMenuLabel>{t("notifications")}</DropdownMenuLabel>
+              <DropdownMenuSeparator />
+              <div className="px-2 py-2 text-xs text-muted-foreground">
+                No new alerts. Manage notification preferences in Settings.
+              </div>
+              <DropdownMenuSeparator />
+              <DropdownMenuItem onClick={() => navigate({ to: "/settings" })}>
+                <Settings className="mr-2 h-4 w-4" /> {t("settings")}
+              </DropdownMenuItem>
+            </DropdownMenuContent>
+          </DropdownMenu>
           <DropdownMenu>
             <DropdownMenuTrigger asChild>
               <Button variant="ghost" className="h-9 gap-2 px-2">
                 <Avatar className="h-7 w-7">
-                  {user?.avatarUrl && <AvatarImage src={user.avatarUrl} alt={user?.name || "User"} />}
+                  {user?.avatarUrl && (
+                    <AvatarImage src={user.avatarUrl} alt={user?.name || "User"} />
+                  )}
                   <AvatarFallback className="bg-gradient-primary text-xs text-primary-foreground">
                     {user?.name?.[0]?.toUpperCase() || "U"}
                   </AvatarFallback>
                 </Avatar>
-                <span className="hidden max-w-[120px] truncate text-sm sm:inline">{user?.name}</span>
+                <span className="hidden max-w-[120px] truncate text-sm sm:inline">
+                  {user?.name}
+                </span>
               </Button>
             </DropdownMenuTrigger>
             <DropdownMenuContent align="end" className="w-56">
               <DropdownMenuLabel>
                 <div className="truncate">{user?.name}</div>
-                <div className="truncate text-xs font-normal text-muted-foreground">{user?.email}</div>
+                <div className="truncate text-xs font-normal text-muted-foreground">
+                  {user?.email}
+                </div>
               </DropdownMenuLabel>
               <DropdownMenuSeparator />
               <DropdownMenuItem onClick={() => navigate({ to: "/settings" })}>
@@ -173,7 +217,8 @@ export function AppLayout({ children }: { children: ReactNode }) {
         <nav className="fixed inset-x-0 bottom-0 z-30 border-t bg-background/95 backdrop-blur lg:hidden">
           <div className="grid grid-cols-5">
             {nav.slice(0, 5).map((item) => {
-              const active = pathname === item.to || (item.to !== "/dashboard" && pathname.startsWith(item.to));
+              const active =
+                pathname === item.to || (item.to !== "/dashboard" && pathname.startsWith(item.to));
               const Icon = item.icon;
               return (
                 <Link

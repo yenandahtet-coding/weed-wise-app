@@ -1,16 +1,20 @@
 import { createContext, useContext, useEffect, useState, type ReactNode } from "react";
-import { 
-  createUserWithEmailAndPassword, 
-  signInWithEmailAndPassword, 
-  signOut, 
-  onAuthStateChanged
+import {
+  createUserWithEmailAndPassword,
+  signInWithEmailAndPassword,
+  signOut,
+  onAuthStateChanged,
+  updateProfile,
+  setPersistence,
+  browserLocalPersistence,
+  browserSessionPersistence,
 } from "firebase/auth";
 import { doc, getDoc, setDoc, serverTimestamp } from "firebase/firestore";
 import { auth, db } from "../firebase/firebaseConfig";
 
-export type User = { 
-  id: string; 
-  name: string; 
+export type User = {
+  id: string;
+  name: string;
   email: string;
   preferredLanguage?: string;
   avatarUrl?: string;
@@ -20,9 +24,14 @@ export type User = {
 type Ctx = {
   user: User | null;
   loading: boolean;
-  login: (email: string, password: string) => Promise<void>;
-  register: (name: string, email: string, password: string) => Promise<void>;
-  logout: () => void;
+  login: (email: string, password: string, remember?: boolean) => Promise<void>;
+  register: (
+    name: string,
+    email: string,
+    password: string,
+    preferredLanguage?: string,
+  ) => Promise<void>;
+  logout: () => Promise<void>;
   updateUser: (patch: Partial<User>) => void;
 };
 
@@ -43,24 +52,28 @@ export function AuthProvider({ children }: { children: ReactNode }) {
             setUser({
               id: firebaseUser.uid,
               email: firebaseUser.email || "",
-              name: data.fullName || "User",
+              name: data.fullName || firebaseUser.displayName || "User",
               preferredLanguage: data.preferredLanguage || "en",
               avatarUrl: data.avatarUrl || "",
               notifications: data.notifications || { detection: true, rec: true, saved: false },
             });
           } else {
-            setUser({
+            setUser((prev) => ({
               id: firebaseUser.uid,
               email: firebaseUser.email || "",
-              name: "User",
-            });
+              name:
+                prev?.id === firebaseUser.uid && prev.name && prev.name !== "User"
+                  ? prev.name
+                  : firebaseUser.displayName || "User",
+              preferredLanguage: prev?.id === firebaseUser.uid ? prev.preferredLanguage : "en",
+            }));
           }
         } catch (error) {
           console.error("Error fetching user profile:", error);
           setUser({
             id: firebaseUser.uid,
             email: firebaseUser.email || "",
-            name: "User",
+            name: firebaseUser.displayName || "User",
           });
         }
       } else {
@@ -72,20 +85,39 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     return () => unsubscribe();
   }, []);
 
-  const login = async (email: string, password: string) => {
+  const login = async (email: string, password: string, remember = true) => {
+    await setPersistence(auth, remember ? browserLocalPersistence : browserSessionPersistence);
     await signInWithEmailAndPassword(auth, email, password);
   };
 
-  const register = async (name: string, email: string, password: string) => {
+  const register = async (
+    name: string,
+    email: string,
+    password: string,
+    preferredLanguage = "en",
+  ) => {
+    const trimmedName = name.trim();
     const userCredential = await createUserWithEmailAndPassword(auth, email, password);
     const fbUser = userCredential.user;
-    
+
+    await updateProfile(fbUser, { displayName: trimmedName }).catch(() => {});
+
     await setDoc(doc(db, "users", fbUser.uid), {
-      fullName: name,
-      email: email,
-      preferredLanguage: "en",
+      fullName: trimmedName,
+      email,
+      preferredLanguage,
+      notifications: { detection: true, rec: true, saved: false },
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
+    });
+
+    // Update context immediately to avoid race condition with onAuthStateChanged
+    setUser({
+      id: fbUser.uid,
+      email: fbUser.email || email,
+      name: trimmedName,
+      preferredLanguage,
+      notifications: { detection: true, rec: true, saved: false },
     });
   };
 

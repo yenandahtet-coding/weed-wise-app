@@ -19,6 +19,10 @@ node_modules/
 # Build files
 dist/
 build/
+.output/
+.wrangler/
+.tanstack/
+coverage/
 
 # IDE
 .vscode/

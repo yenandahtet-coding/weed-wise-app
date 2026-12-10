@@ -1,5 +1,5 @@
 import { createFileRoute, useNavigate } from "@tanstack/react-router";
-import { useEffect, useState, useRef } from "react";
+import { useEffect, useState, useRef, type ComponentType } from "react";
 import { User, Bell, Palette, ShieldCheck, LogOut, Sun, Moon, Camera, Loader2 } from "lucide-react";
 import { toast } from "sonner";
 import { RequireAuth } from "@/components/RequireAuth";
@@ -8,11 +8,17 @@ import { Card } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { useAuth } from "@/lib/auth";
 import { useI18n, type Lang } from "@/lib/i18n";
-import { updateUserProfile } from "@/lib/firebaseService";
+import { updateUserProfile, uploadUserAvatar } from "@/lib/firebaseService";
 import { sendPasswordResetEmail } from "firebase/auth";
 import { auth } from "@/firebase/firebaseConfig";
 
@@ -23,7 +29,11 @@ export const Route = createFileRoute("/settings")({
       { name: "description", content: "Manage your account and preferences." },
     ],
   }),
-  component: () => <RequireAuth><SettingsPage /></RequireAuth>,
+  component: () => (
+    <RequireAuth>
+      <SettingsPage />
+    </RequireAuth>
+  ),
 });
 
 function SettingsPage() {
@@ -76,9 +86,10 @@ function SettingsPage() {
             const sy = (img.height - minSide) / 2;
             ctx.drawImage(img, sx, sy, minSide, minSide, 0, 0, 256, 256);
             const dataUrl = canvas.toDataURL("image/jpeg", 0.85);
+            const avatarUrl = await uploadUserAvatar(user.id, dataUrl);
 
-            await updateUserProfile(user.id, { avatarUrl: dataUrl });
-            updateUser({ avatarUrl: dataUrl });
+            await updateUserProfile(user.id, { avatarUrl });
+            updateUser({ avatarUrl });
             toast.success("Profile photo updated");
           }
         } catch (err) {
@@ -113,9 +124,9 @@ function SettingsPage() {
       setSendingReset(true);
       await sendPasswordResetEmail(auth, user.email);
       toast.success(`Password reset link sent to ${user.email}`);
-    } catch (err: any) {
+    } catch (err: unknown) {
       console.error("Password reset error:", err);
-      toast.error(err?.message || "Failed to send reset email");
+      toast.error((err as { message?: string })?.message || "Failed to send reset email");
     } finally {
       setSendingReset(false);
     }
@@ -139,7 +150,11 @@ function SettingsPage() {
               className="absolute -bottom-1 -right-1 grid h-7 w-7 place-items-center rounded-full bg-primary text-primary-foreground shadow hover:scale-105 transition-all"
               title="Upload profile photo"
             >
-              {uploadingAvatar ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Camera className="h-3.5 w-3.5" />}
+              {uploadingAvatar ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Camera className="h-3.5 w-3.5" />
+              )}
             </button>
             <input
               ref={avatarInputRef}
@@ -164,13 +179,18 @@ function SettingsPage() {
             <Input defaultValue={user?.email} disabled />
           </div>
         </div>
-        <Button 
-          className="bg-gradient-primary" 
+        <Button
+          className="bg-gradient-primary"
           onClick={async () => {
             if (!user) return;
+            const trimmed = name.trim();
+            if (!trimmed) {
+              toast.error("Name cannot be empty");
+              return;
+            }
             try {
-              await updateUserProfile(user.id, { fullName: name, preferredLanguage: lang });
-              updateUser({ name });
+              await updateUserProfile(user.id, { fullName: trimmed, preferredLanguage: lang });
+              updateUser({ name: trimmed, preferredLanguage: lang });
               toast.success("Profile updated");
             } catch (err) {
               console.error("Profile update error:", err);
@@ -183,8 +203,25 @@ function SettingsPage() {
       </Section>
 
       <Section icon={Palette} title={t("language")}>
-        <Select value={lang} onValueChange={(v) => { setLang(v as Lang); toast.success("Language updated"); }}>
-          <SelectTrigger className="w-full sm:w-64"><SelectValue /></SelectTrigger>
+        <Select
+          value={lang}
+          onValueChange={async (v) => {
+            const nextLang = v as Lang;
+            setLang(nextLang);
+            if (user) {
+              try {
+                await updateUserProfile(user.id, { preferredLanguage: nextLang });
+                updateUser({ preferredLanguage: nextLang });
+              } catch (err) {
+                console.error("Language sync error:", err);
+              }
+            }
+            toast.success("Language updated");
+          }}
+        >
+          <SelectTrigger className="w-full sm:w-64">
+            <SelectValue />
+          </SelectTrigger>
           <SelectContent>
             <SelectItem value="en">English</SelectItem>
             <SelectItem value="my">မြန်မာ</SelectItem>
@@ -193,15 +230,37 @@ function SettingsPage() {
       </Section>
 
       <Section icon={Bell} title={t("notifications")}>
-        <Toggle label="Detection completed" v={notif.detection} onChange={(v) => handleNotifChange("detection", v)} />
-        <Toggle label="Recommendation available" v={notif.rec} onChange={(v) => handleNotifChange("rec", v)} />
-        <Toggle label="History saved" v={notif.saved} onChange={(v) => handleNotifChange("saved", v)} />
+        <Toggle
+          label="Detection completed"
+          v={notif.detection}
+          onChange={(v) => handleNotifChange("detection", v)}
+        />
+        <Toggle
+          label="Recommendation available"
+          v={notif.rec}
+          onChange={(v) => handleNotifChange("rec", v)}
+        />
+        <Toggle
+          label="History saved"
+          v={notif.saved}
+          onChange={(v) => handleNotifChange("saved", v)}
+        />
       </Section>
 
       <Section icon={Palette} title={t("appearance")}>
         <div className="grid grid-cols-2 gap-3">
-          <ThemeCard active={!dark} icon={Sun} label={t("lightMode")} onClick={() => toggleDark(false)} />
-          <ThemeCard active={dark} icon={Moon} label={t("darkMode")} onClick={() => toggleDark(true)} />
+          <ThemeCard
+            active={!dark}
+            icon={Sun}
+            label={t("lightMode")}
+            onClick={() => toggleDark(false)}
+          />
+          <ThemeCard
+            active={dark}
+            icon={Moon}
+            label={t("darkMode")}
+            onClick={() => toggleDark(true)}
+          />
         </div>
       </Section>
 
@@ -210,15 +269,30 @@ function SettingsPage() {
           {sendingReset ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : null}
           {t("changePassword")}
         </Button>
-        <Button variant="destructive" onClick={() => { logout(); navigate({ to: "/login" }); }}>
-          <LogOut className="mr-2 h-4 w-4" />{t("logout")}
+        <Button
+          variant="destructive"
+          onClick={async () => {
+            await logout();
+            navigate({ to: "/login" });
+          }}
+        >
+          <LogOut className="mr-2 h-4 w-4" />
+          {t("logout")}
         </Button>
       </Section>
     </div>
   );
 }
 
-function Section({ icon: Icon, title, children }: { icon: any; title: string; children: React.ReactNode }) {
+function Section({
+  icon: Icon,
+  title,
+  children,
+}: {
+  icon: ComponentType<{ className?: string }>;
+  title: string;
+  children: React.ReactNode;
+}) {
   return (
     <Card className="space-y-4 p-5">
       <div className="flex items-center gap-2">
@@ -231,7 +305,15 @@ function Section({ icon: Icon, title, children }: { icon: any; title: string; ch
     </Card>
   );
 }
-function Toggle({ label, v, onChange }: { label: string; v: boolean; onChange: (v: boolean) => void }) {
+function Toggle({
+  label,
+  v,
+  onChange,
+}: {
+  label: string;
+  v: boolean;
+  onChange: (v: boolean) => void;
+}) {
   return (
     <div className="flex items-center justify-between rounded-lg border p-3">
       <span className="text-sm">{label}</span>
@@ -239,12 +321,24 @@ function Toggle({ label, v, onChange }: { label: string; v: boolean; onChange: (
     </div>
   );
 }
-function ThemeCard({ active, icon: Icon, label, onClick }: { active: boolean; icon: any; label: string; onClick: () => void }) {
+function ThemeCard({
+  active,
+  icon: Icon,
+  label,
+  onClick,
+}: {
+  active: boolean;
+  icon: ComponentType<{ className?: string }>;
+  label: string;
+  onClick: () => void;
+}) {
   return (
     <button
       onClick={onClick}
       className={`flex flex-col items-center gap-2 rounded-xl border-2 p-4 transition-all ${
-        active ? "border-primary bg-primary/10 shadow-soft" : "border-border hover:border-primary/50"
+        active
+          ? "border-primary bg-primary/10 shadow-soft"
+          : "border-border hover:border-primary/50"
       }`}
     >
       <Icon className="h-6 w-6" />

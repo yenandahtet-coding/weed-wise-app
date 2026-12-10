@@ -11,10 +11,9 @@ import { useEffect, type ReactNode } from "react";
 
 import appCss from "../styles.css?url";
 import { reportLovableError } from "../lib/lovable-error-reporting";
-import { I18nProvider } from "@/lib/i18n";
+import { I18nProvider, useI18n, type Lang } from "@/lib/i18n";
 import { AuthProvider, useAuth } from "@/lib/auth";
 import { Toaster } from "@/components/ui/sonner";
-import { Loader2 } from "lucide-react";
 
 function NotFoundComponent() {
   return (
@@ -82,9 +81,16 @@ export const Route = createRootRouteWithContext<{ queryClient: QueryClient }>()(
       { charSet: "utf-8" },
       { name: "viewport", content: "width=device-width, initial-scale=1" },
       { title: "AgriScan AI — Weed Detection & Herbicide Recommendation" },
-      { name: "description", content: "AI-powered weed detection, herbicide recommendation and 3D spraying simulation for modern farmers." },
+      {
+        name: "description",
+        content:
+          "AI-powered weed detection, herbicide recommendation and 3D spraying simulation for modern farmers.",
+      },
       { property: "og:title", content: "AgriScan AI" },
-      { property: "og:description", content: "AI-powered weed detection & herbicide recommendation." },
+      {
+        property: "og:description",
+        content: "AI-powered weed detection & herbicide recommendation.",
+      },
       { property: "og:type", content: "website" },
       { name: "twitter:card", content: "summary_large_image" },
     ],
@@ -99,7 +105,7 @@ export const Route = createRootRouteWithContext<{ queryClient: QueryClient }>()(
         rel: "stylesheet",
         href: "https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap",
       },
-      { rel: "icon", href: "/favicon.ico", type: "image/x-icon" },
+      { rel: "icon", href: "/Green_Plant_Scan_Logo.png", type: "image/png" },
     ],
   }),
   shellComponent: RootShell,
@@ -122,39 +128,34 @@ function RootShell({ children }: { children: ReactNode }) {
   );
 }
 
-function ProtectedOutlet() {
+function AppShellEffects() {
   const { user, loading } = useAuth();
+  const { setLang } = useI18n();
   const router = useRouter();
-  
+
+  // Restore saved theme globally across all routes
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const savedTheme = localStorage.getItem("theme");
+    document.documentElement.classList.toggle("dark", savedTheme === "dark");
+  }, []);
+
+  // Sync user's Firestore language preference when signing in
+  useEffect(() => {
+    if (user?.preferredLanguage === "en" || user?.preferredLanguage === "my") {
+      setLang(user.preferredLanguage as Lang);
+    }
+  }, [user?.preferredLanguage, setLang]);
+
+  // Redirect already-authenticated users away from public auth entry pages.
+  // Protected routes enforce auth via <RequireAuth>, allowing real 404 routes to render normally.
   useEffect(() => {
     const path = router.state.location.pathname;
-    const publicPaths = ["/", "/login", "/register"];
-    const isProtected = !publicPaths.includes(path);
-
-    if (!loading) {
-      if (!user && isProtected) {
-        router.navigate({ to: "/login", replace: true });
-      } else if (user && publicPaths.includes(path)) {
-        router.navigate({ to: "/dashboard", replace: true });
-      }
+    const authOnlyPaths = ["/", "/login", "/register"];
+    if (!loading && user && authOnlyPaths.includes(path)) {
+      router.navigate({ to: "/dashboard", replace: true });
     }
   }, [loading, user, router.state.location.pathname, router]);
-
-  if (loading) {
-    return (
-      <div className="flex min-h-screen items-center justify-center bg-background">
-        <Loader2 className="h-8 w-8 animate-spin text-primary" />
-      </div>
-    );
-  }
-
-  const path = router.state.location.pathname;
-  const publicPaths = ["/", "/login", "/register"];
-  const isProtected = !publicPaths.includes(path);
-
-  if (!user && isProtected) {
-    return null;
-  }
 
   return <Outlet />;
 }
@@ -166,7 +167,7 @@ function RootComponent() {
     <QueryClientProvider client={queryClient}>
       <I18nProvider>
         <AuthProvider>
-          <ProtectedOutlet />
+          <AppShellEffects />
           <Toaster richColors position="top-right" />
         </AuthProvider>
       </I18nProvider>

@@ -1,4 +1,4 @@
-import { createContext, useContext, useEffect, useState, type ReactNode } from "react";
+import { createContext, useCallback, useContext, useEffect, useState, type ReactNode } from "react";
 
 export type Lang = "en" | "my";
 
@@ -47,7 +47,8 @@ const dict = {
     openCamera: "Open Camera",
     uploadImage: "Upload from Gallery",
     dragDrop: "Drag & drop an image, or click to browse",
-    scanTip: "Take a clear photo of the weeds from a suitable distance for better detection accuracy.",
+    scanTip:
+      "Take a clear photo of the weeds from a suitable distance for better detection accuracy.",
     analyze: "Analyze Image",
     remove: "Remove",
     retake: "Retake",
@@ -87,7 +88,8 @@ const dict = {
     waterRequired: "Water Required",
     herbicideRequired: "Herbicide Required",
     mixingRatio: "Mixing Ratio",
-    dosageDisclaimer: "For demonstration only. Verify actual rates against the product label and local agricultural guidance.",
+    dosageDisclaimer:
+      "For demonstration only. Verify actual rates against the product label and local agricultural guidance.",
     // 3D
     simulation: "3D Visualization",
     spraying: "Spraying Simulation",
@@ -226,14 +228,23 @@ export function I18nProvider({ children }: { children: ReactNode }) {
   const [lang, setLangState] = useState<Lang>("en");
 
   useEffect(() => {
-    const saved = (typeof window !== "undefined" && (localStorage.getItem("lang") as Lang)) || "en";
-    setLangState(saved);
+    if (typeof window === "undefined") return;
+    const saved = localStorage.getItem("lang");
+    if (saved === "en" || saved === "my") {
+      setLangState(saved);
+    }
   }, []);
 
-  const setLang = (l: Lang) => {
+  useEffect(() => {
+    if (typeof document !== "undefined") {
+      document.documentElement.lang = lang;
+    }
+  }, [lang]);
+
+  const setLang = useCallback((l: Lang) => {
     setLangState(l);
     if (typeof window !== "undefined") localStorage.setItem("lang", l);
-  };
+  }, []);
 
   const t = (k: TranslationKey) => dict[lang][k] || dict.en[k] || k;
 
