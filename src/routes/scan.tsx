@@ -42,7 +42,7 @@ export const Route = createFileRoute("/scan")({
 
 const API_BASE_URL =
   import.meta.env.VITE_API_URL ||
-  (import.meta.env.PROD ? "https://weed-wise-app.onrender.com" : "");
+  (import.meta.env.PROD ? "https://weed-wise-app-production.up.railway.app" : "");
 const MAX_FILE_SIZE_BYTES = 10 * 1024 * 1024; // 10 MB
 const LIVE_POLL_COOLDOWN_MS = 2000;
 
