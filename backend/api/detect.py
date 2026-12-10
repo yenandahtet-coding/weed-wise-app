@@ -227,13 +227,46 @@ def _normalize_gemini_payload(raw_data: dict[str, Any], lang: str) -> dict[str, 
     }
 
 
+_discovered_gemini_model: Optional[str] = None
+
+
+async def _discover_available_flash_models(client: httpx.AsyncClient) -> list[str]:
+    """Query Gemini v1beta/models to auto-discover working generateContent Flash models."""
+    try:
+        res = await client.get(
+            "https://generativelanguage.googleapis.com/v1beta/models",
+            headers={"x-goog-api-key": GEMINI_API_KEY},
+        )
+        res.raise_for_status()
+        models = res.json().get("models") or []
+        flash_candidates: list[str] = []
+        for m in models:
+            name = str(m.get("name") or "")
+            methods = m.get("supportedGenerationMethods") or []
+            if "generateContent" not in methods:
+                continue
+            short = name.removeprefix("models/")
+            lower = short.lower()
+            if "flash" in lower and not any(
+                skip in lower for skip in ("tts", "image", "embedding", "live", "audio", "robotics")
+            ):
+                flash_candidates.append(short)
+        # Prefer newest version strings first
+        flash_candidates.sort(reverse=True)
+        return flash_candidates[:4]
+    except Exception as exc:
+        logger.warning("Gemini model auto-discovery failed: %s", exc)
+        return []
+
+
 async def _identify_weed_with_gemini(
     contents: bytes,
     mime_type: str,
     lang: str,
     detector_classes: list[str],
 ) -> Optional[dict[str, Any]]:
-    """Call Gemini Vision API asynchronously via REST with model fallback."""
+    """Call Gemini Vision API asynchronously via REST with model fallback & auto-discovery."""
+    global _discovered_gemini_model
     if not GEMINI_API_KEY:
         return None
 
@@ -283,38 +316,62 @@ Respond ONLY with a valid JSON object matching this exact schema:
         },
     }
 
-    models_to_try = [GEMINI_MODEL, *[m for m in GEMINI_FALLBACK_MODELS if m != GEMINI_MODEL]]
+    initial_models: list[str] = []
+    for candidate in [_discovered_gemini_model, GEMINI_MODEL, *GEMINI_FALLBACK_MODELS]:
+        if candidate and candidate not in initial_models:
+            initial_models.append(candidate)
+
+    async def _try_model(client: httpx.AsyncClient, model_name: str) -> Optional[dict[str, Any]]:
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent"
+        res = await client.post(
+            url,
+            headers={
+                "Content-Type": "application/json",
+                "x-goog-api-key": GEMINI_API_KEY,
+            },
+            json=payload,
+        )
+        if res.status_code == 404:
+            logger.warning("Gemini model '%s' not found (404), trying fallback model.", model_name)
+            return None
+        res.raise_for_status()
+        body = res.json()
+        candidates = body.get("candidates") or []
+        if not candidates:
+            return None
+        parts = (candidates[0].get("content") or {}).get("parts") or []
+        text = "".join(p.get("text", "") for p in parts).strip()
+        if not text:
+            return None
+        match = re.search(r"\{.*\}", text, re.DOTALL)
+        parsed = json.loads(match.group(0) if match else text)
+        if isinstance(parsed, dict):
+            return _normalize_gemini_payload(parsed, lang)
+        return None
+
     async with httpx.AsyncClient(timeout=20.0) as client:
-        for model_name in models_to_try:
-            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent"
+        for model_name in initial_models:
             try:
-                res = await client.post(
-                    url,
-                    headers={
-                        "Content-Type": "application/json",
-                        "x-goog-api-key": GEMINI_API_KEY,
-                    },
-                    json=payload,
-                )
-                if res.status_code == 404:
-                    logger.warning("Gemini model '%s' not found (404), trying fallback model.", model_name)
-                    continue
-                res.raise_for_status()
-                body = res.json()
-                candidates = body.get("candidates") or []
-                if not candidates:
-                    continue
-                parts = (candidates[0].get("content") or {}).get("parts") or []
-                text = "".join(p.get("text", "") for p in parts).strip()
-                if not text:
-                    continue
-                match = re.search(r"\{.*\}", text, re.DOTALL)
-                parsed = json.loads(match.group(0) if match else text)
-                if isinstance(parsed, dict):
-                    return _normalize_gemini_payload(parsed, lang)
+                result = await _try_model(client, model_name)
+                if result:
+                    _discovered_gemini_model = model_name
+                    return result
             except Exception as exc:
                 logger.warning("Gemini request failed for model '%s': %s", model_name, exc)
+
+        # If all configured models returned 404/failed, auto-discover active Flash models
+        discovered = await _discover_available_flash_models(client)
+        for model_name in discovered:
+            if model_name in initial_models:
                 continue
+            try:
+                result = await _try_model(client, model_name)
+                if result:
+                    _discovered_gemini_model = model_name
+                    logger.info("Auto-discovered working Gemini model: %s", model_name)
+                    return result
+            except Exception as exc:
+                logger.warning("Gemini request failed for discovered model '%s': %s", model_name, exc)
 
     return None
 
