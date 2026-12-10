@@ -1,12 +1,30 @@
 import { createFileRoute, useNavigate } from "@tanstack/react-router";
 import { useRef, useState, useEffect, useCallback } from "react";
-import { Camera, Upload, ImagePlus, X, RefreshCw, Sparkles, Loader2, Info, StopCircle } from "lucide-react";
+import {
+  Camera,
+  Upload,
+  ImagePlus,
+  X,
+  RefreshCw,
+  Sparkles,
+  Loader2,
+  Info,
+  StopCircle,
+  AlertTriangle,
+} from "lucide-react";
+import { toast } from "sonner";
 import { RequireAuth } from "@/components/RequireAuth";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { useI18n } from "@/lib/i18n";
-import { WEED_SPECIES, setCurrentDetection, type DetectionRecord } from "@/data/mock";
+import {
+  setCurrentDetection,
+  type BoundingBox,
+  type DetectionRecord,
+  type GeminiWeedData,
+} from "@/data/mock";
 import { Progress } from "@/components/ui/progress";
+import { auth } from "@/firebase/firebaseConfig";
 
 export const Route = createFileRoute("/scan")({
   head: () => ({
@@ -15,16 +33,122 @@ export const Route = createFileRoute("/scan")({
       { name: "description", content: "Capture or upload a photo to detect weeds using AI." },
     ],
   }),
-  component: () => <RequireAuth><ScanPage /></RequireAuth>,
+  component: () => (
+    <RequireAuth>
+      <ScanPage />
+    </RequireAuth>
+  ),
 });
 
-const API_BASE_URL = import.meta.env.VITE_API_URL || (import.meta.env.PROD ? "https://weed-wise-app.onrender.com" : "");
+const API_BASE_URL =
+  import.meta.env.VITE_API_URL ||
+  (import.meta.env.PROD ? "https://weed-wise-app.onrender.com" : "");
+const MAX_FILE_SIZE_BYTES = 10 * 1024 * 1024; // 10 MB
+const LIVE_POLL_COOLDOWN_MS = 2000;
+
+interface DetectApiResponse {
+  filename: string;
+  has_weeds?: boolean;
+  detected_weeds: number;
+  severity_level: "Low" | "Medium" | "High";
+  confidence: number;
+  coverage_pct?: number;
+  boxes: BoundingBox[];
+  gemini_data: GeminiWeedData | null;
+  scientific_name?: string;
+  active_ingredient?: string;
+  identification_source?: string;
+}
+
+function formatLocalDate(d: Date): string {
+  const yyyy = d.getFullYear();
+  const mm = String(d.getMonth() + 1).padStart(2, "0");
+  const dd = String(d.getDate()).padStart(2, "0");
+  return `${yyyy}-${mm}-${dd}`;
+}
+
+function formatLocalTime(d: Date): string {
+  const hh = String(d.getHours()).padStart(2, "0");
+  const mi = String(d.getMinutes()).padStart(2, "0");
+  return `${hh}:${mi}`;
+}
+
+async function buildAuthHeaders(): Promise<Record<string, string>> {
+  const currentUser = auth.currentUser;
+  if (!currentUser) return {};
+  try {
+    const token = await currentUser.getIdToken();
+    return { Authorization: `Bearer ${token}` };
+  } catch {
+    return {};
+  }
+}
+
+function buildRecordFromApi(
+  data: DetectApiResponse,
+  imageDataUrl: string,
+  gpsCoords: { lat: number; lng: number; name: string },
+  lang: "en" | "my",
+): DetectionRecord {
+  const boxes = data.boxes || [];
+  const hasWeeds = data.has_weeds ?? data.detected_weeds > 0;
+  const detectedName = !hasWeeds
+    ? lang === "my"
+      ? "ပေါင်းပင် မတွေ့ရှိပါ"
+      : "No Weeds Detected"
+    : data.gemini_data?.name ||
+      boxes[0]?.class_name ||
+      (lang === "my" ? "ပေါင်းပင်" : "Detected Weed");
+
+  const weedSlug =
+    data.gemini_data?.id ||
+    (data.scientific_name || detectedName)
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-|-$/g, "") ||
+    "weed";
+
+  const now = new Date();
+  const computedCoverage =
+    typeof data.coverage_pct === "number"
+      ? data.coverage_pct
+      : hasWeeds
+        ? Math.min(100, Math.max(1, data.detected_weeds * 2))
+        : 0;
+
+  return {
+    id: `rec_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+    date: formatLocalDate(now),
+    time: formatLocalTime(now),
+    createdAtIso: now.toISOString(),
+    location: { name: gpsCoords.name, lat: gpsCoords.lat, lng: gpsCoords.lng },
+    image: imageDataUrl,
+    weedId: hasWeeds ? weedSlug : "none",
+    weedName: detectedName,
+    scientificName: hasWeeds ? data.scientific_name || data.gemini_data?.scientific || "" : "",
+    activeIngredient: hasWeeds
+      ? data.active_ingredient || data.gemini_data?.herbicide?.activeIngredient || ""
+      : "",
+    density: hasWeeds ? data.severity_level : "Low",
+    confidence: hasWeeds ? data.confidence : 0,
+    detectedCount: data.detected_weeds,
+    hasWeeds,
+    coverage: computedCoverage,
+    fieldArea: 2,
+    areaUnit: "Acre",
+    boundingBoxes: boxes,
+    identificationSource: data.identification_source,
+    geminiData: hasWeeds ? data.gemini_data : null,
+  };
+}
 
 function ScanPage() {
   const { t, lang } = useI18n();
   const navigate = useNavigate();
   const fileRef = useRef<HTMLInputElement>(null);
   const camRef = useRef<HTMLInputElement>(null);
+  const previewUrlRef = useRef<string | null>(null);
+
   const [file, setFile] = useState<File | null>(null);
   const [preview, setPreview] = useState<string | null>(null);
   const [base64Img, setBase64Img] = useState<string | null>(null);
@@ -33,61 +157,102 @@ function ScanPage() {
   const [step, setStep] = useState(0);
 
   // Real GPS coordinates from the browser
-  const [gpsCoords, setGpsCoords] = useState<{ lat: number; lng: number; name: string }>(
-    { lat: 0, lng: 0, name: "Current location" }
-  );
+  const [gpsCoords, setGpsCoords] = useState<{ lat: number; lng: number; name: string }>({
+    lat: 0,
+    lng: 0,
+    name: "Location unavailable",
+  });
 
   useEffect(() => {
-    if (!navigator.geolocation) return;
+    if (typeof navigator === "undefined" || !navigator.geolocation) return;
+    let cancelled = false;
     navigator.geolocation.getCurrentPosition(
       async (pos) => {
+        if (cancelled) return;
         const { latitude: lat, longitude: lng } = pos.coords;
-        let name = "Current location";
+        let name = `${lat.toFixed(4)}, ${lng.toFixed(4)}`;
         try {
-          // Free reverse-geocode with OpenStreetMap Nominatim (no API key)
           const res = await fetch(
             `https://nominatim.openstreetmap.org/reverse?lat=${lat}&lon=${lng}&format=json`,
-            { headers: { "Accept-Language": "en" } }
+            { headers: { "Accept-Language": "en" } },
           );
-          const json = await res.json();
-          name = json.address?.city ||
-                 json.address?.town ||
-                 json.address?.village ||
-                 json.address?.county ||
-                 "Current location";
-        } catch (_) { /* keep default */ }
-        setGpsCoords({ lat, lng, name });
+          if (res.ok) {
+            const json = await res.json();
+            name =
+              json.address?.city ||
+              json.address?.town ||
+              json.address?.village ||
+              json.address?.county ||
+              name;
+          }
+        } catch {
+          // Keep coordinate fallback
+        }
+        if (!cancelled) setGpsCoords({ lat, lng, name });
       },
-      () => { /* permission denied — keep defaults */ },
-      { enableHighAccuracy: true, timeout: 8000 }
+      () => {
+        // Permission denied — keep defaults
+      },
+      { enableHighAccuracy: true, timeout: 8000 },
     );
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // Revoke object URL on unmount
+  useEffect(() => {
+    return () => {
+      if (previewUrlRef.current) {
+        URL.revokeObjectURL(previewUrlRef.current);
+        previewUrlRef.current = null;
+      }
+    };
   }, []);
 
   // Live Mode states
   const [isLiveMode, setIsLiveMode] = useState(false);
+  const [liveStream, setLiveStream] = useState<MediaStream | null>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const streamRef = useRef<MediaStream | null>(null);
-  const intervalRef = useRef<any>(null);
+  const liveActiveRef = useRef(false);
+  const liveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const liveAbortRef = useRef<AbortController | null>(null);
   const [liveBase64, setLiveBase64] = useState<string | null>(null);
-  const [liveDetectionData, setLiveDetectionData] = useState<any>(null);
+  const [liveWeedCount, setLiveWeedCount] = useState<number | null>(null);
+  const [liveError, setLiveError] = useState<string | null>(null);
 
   const handleFile = (f: File) => {
-    setFile(f);
+    if (!f.type.startsWith("image/")) {
+      toast.error("Please select a valid image file (JPG, PNG, WEBP).");
+      return;
+    }
+    if (f.size > MAX_FILE_SIZE_BYTES) {
+      toast.error("Image is too large. Maximum allowed size is 10 MB.");
+      return;
+    }
+
+    if (previewUrlRef.current) {
+      URL.revokeObjectURL(previewUrlRef.current);
+    }
     const url = URL.createObjectURL(f);
+    previewUrlRef.current = url;
+    setFile(f);
     setPreview(url);
-    
-    // Compress image to base64 for Firestore (bypassing Firebase Storage)
+    setBase64Img(null);
+
+    // Compress image for display/storage preview
     const img = new Image();
     img.onload = () => {
       const canvas = document.createElement("canvas");
-      const scale = Math.min(1, 800 / img.width); // Resize to max 800px width for better AI detection
-      canvas.width = img.width * scale;
-      canvas.height = img.height * scale;
+      const scale = Math.min(1, 800 / img.width);
+      canvas.width = Math.round(img.width * scale);
+      canvas.height = Math.round(img.height * scale);
       const ctx = canvas.getContext("2d");
       if (ctx) {
         ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-        setBase64Img(canvas.toDataURL("image/jpeg", 0.9)); // Increase quality to 90%
+        setBase64Img(canvas.toDataURL("image/jpeg", 0.82));
       }
     };
     img.src = url;
@@ -97,25 +262,53 @@ function ScanPage() {
     e.preventDefault();
     setDragOver(false);
     const f = e.dataTransfer.files?.[0];
-    if (f && f.type.startsWith("image/")) handleFile(f);
+    if (f) handleFile(f);
   };
 
   const clear = () => {
+    if (previewUrlRef.current) {
+      URL.revokeObjectURL(previewUrlRef.current);
+      previewUrlRef.current = null;
+    }
     setFile(null);
     setPreview(null);
+    setBase64Img(null);
+    if (fileRef.current) fileRef.current.value = "";
+    if (camRef.current) camRef.current.value = "";
   };
 
   const stopCamera = useCallback(() => {
-    if (intervalRef.current) {
-      clearInterval(intervalRef.current);
-      intervalRef.current = null;
+    liveActiveRef.current = false;
+    if (liveTimerRef.current) {
+      clearTimeout(liveTimerRef.current);
+      liveTimerRef.current = null;
+    }
+    if (liveAbortRef.current) {
+      liveAbortRef.current.abort();
+      liveAbortRef.current = null;
     }
     if (streamRef.current) {
       streamRef.current.getTracks().forEach((track) => track.stop());
       streamRef.current = null;
     }
+    if (videoRef.current) {
+      videoRef.current.srcObject = null;
+    }
+    setLiveStream(null);
     setIsLiveMode(false);
+    setLiveWeedCount(null);
+    setLiveError(null);
   }, []);
+
+  // Reliably attach MediaStream after <video> mounts (prevents black-screen race condition)
+  useEffect(() => {
+    if (!isLiveMode || !liveStream || !videoRef.current) return;
+    const video = videoRef.current;
+    video.srcObject = liveStream;
+    video.play().catch(() => {
+      // Autoplay handled by muted + playsInline; ignore play interruption
+    });
+  }, [isLiveMode, liveStream]);
 
   useEffect(() => {
     return () => {
@@ -123,151 +316,253 @@ function ScanPage() {
     };
   }, [stopCamera]);
 
-  const drawLiveBoxes = useCallback((boxes: any[], videoWidth: number, videoHeight: number) => {
-    if (!canvasRef.current || !videoRef.current) return;
+  /**
+   * Maps normalized box percentages onto the actual rendered content rectangle of an
+   * `object-contain` video element (accounting for letterboxing/pillarboxing).
+   */
+  const drawLiveBoxes = useCallback((boxes: BoundingBox[]) => {
     const canvas = canvasRef.current;
     const video = videoRef.current;
-    
-    // Make overlay canvas match the rendered video element size
-    canvas.width = video.clientWidth;
-    canvas.height = video.clientHeight;
-    
+    if (!canvas || !video || video.videoWidth === 0 || video.videoHeight === 0) return;
+
+    const elemW = video.clientWidth;
+    const elemH = video.clientHeight;
+    canvas.width = elemW;
+    canvas.height = elemH;
+
     const ctx = canvas.getContext("2d");
     if (!ctx) return;
-    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    ctx.clearRect(0, 0, elemW, elemH);
 
-    boxes.forEach(b => {
-      // boxes are in percentages
-      const x = (b.x / 100) * canvas.width;
-      const y = (b.y / 100) * canvas.height;
-      const w = (b.w / 100) * canvas.width;
-      const h = (b.h / 100) * canvas.height;
+    const videoRatio = video.videoWidth / video.videoHeight;
+    const elemRatio = elemW / elemH;
 
-      ctx.strokeStyle = "#10b981"; // primary green
+    let renderW = elemW;
+    let renderH = elemH;
+    let offsetX = 0;
+    let offsetY = 0;
+
+    if (videoRatio > elemRatio) {
+      renderH = elemW / videoRatio;
+      offsetY = (elemH - renderH) / 2;
+    } else {
+      renderW = elemH * videoRatio;
+      offsetX = (elemW - renderW) / 2;
+    }
+
+    boxes.forEach((b) => {
+      const x = offsetX + (b.x / 100) * renderW;
+      const y = offsetY + (b.y / 100) * renderH;
+      const w = (b.w / 100) * renderW;
+      const h = (b.h / 100) * renderH;
+
+      ctx.strokeStyle = "#10b981";
       ctx.lineWidth = 3;
       ctx.strokeRect(x, y, w, h);
 
-      ctx.fillStyle = "#10b981";
-      ctx.font = "14px sans-serif";
+      ctx.font = "600 13px sans-serif";
       const text = `${b.class_name} · ${b.confidence}%`;
-      // Draw background for text
       const textWidth = ctx.measureText(text).width;
-      ctx.fillRect(x, y - 20, textWidth + 10, 20);
-      
+      const labelY = Math.max(20, y);
+
+      ctx.fillStyle = "#10b981";
+      ctx.fillRect(x, labelY - 20, textWidth + 10, 20);
+
       ctx.fillStyle = "white";
-      ctx.fillText(text, x + 5, y - 5);
+      ctx.fillText(text, x + 5, labelY - 5);
     });
   }, []);
 
-  const startCamera = async () => {
-    setIsLiveMode(true);
-    try {
-      let stream;
+  const captureVideoFrame = (): Promise<{ blob: Blob; dataUrl: string } | null> => {
+    const video = videoRef.current;
+    if (!video || video.videoWidth === 0 || video.videoHeight === 0) return Promise.resolve(null);
+
+    const scale = Math.min(1, 800 / video.videoWidth);
+    const sendCanvas = document.createElement("canvas");
+    sendCanvas.width = Math.round(video.videoWidth * scale);
+    sendCanvas.height = Math.round(video.videoHeight * scale);
+    const sendCtx = sendCanvas.getContext("2d");
+    if (!sendCtx) return Promise.resolve(null);
+    sendCtx.drawImage(video, 0, 0, sendCanvas.width, sendCanvas.height);
+
+    const dataUrl = sendCanvas.toDataURL("image/jpeg", 0.82);
+    return new Promise((resolve) => {
+      sendCanvas.toBlob(
+        (blob) => {
+          if (!blob) resolve(null);
+          else resolve({ blob, dataUrl });
+        },
+        "image/jpeg",
+        0.82,
+      );
+    });
+  };
+
+  const clearLiveCanvas = useCallback(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext("2d");
+    if (ctx) ctx.clearRect(0, 0, canvas.width, canvas.height);
+  }, []);
+
+  const runLivePollCycle = useCallback(async () => {
+    if (!liveActiveRef.current) return;
+
+    let nextDelayMs = LIVE_POLL_COOLDOWN_MS;
+    const frame = await captureVideoFrame();
+    if (frame && liveActiveRef.current) {
+      setLiveBase64(frame.dataUrl);
+      const formData = new FormData();
+      formData.append("file", frame.blob, "live.jpg");
+
+      const controller = new AbortController();
+      liveAbortRef.current = controller;
+
       try {
-        // Try to get rear camera first (useful for mobile)
+        const headers = await buildAuthHeaders();
+        // Use skip_llm=true on preview frames so we only run fast object detection and do NOT burn Gemini quota
+        const apiRes = await fetch(`${API_BASE_URL}/api/detect?lang=${lang}&skip_llm=true`, {
+          method: "POST",
+          headers,
+          body: formData,
+          signal: controller.signal,
+        });
+        if (!liveActiveRef.current) return;
+
+        if (apiRes.ok) {
+          const data: DetectApiResponse = await apiRes.json();
+          setLiveError(null);
+          setLiveWeedCount(data.detected_weeds);
+          drawLiveBoxes(data.boxes || []);
+        } else {
+          clearLiveCanvas();
+          if (apiRes.status === 429) {
+            const retrySec = Number(apiRes.headers.get("Retry-After")) || 5;
+            nextDelayMs = Math.max(LIVE_POLL_COOLDOWN_MS, retrySec * 1000);
+            setLiveError(`Rate limit reached — retrying in ${retrySec}s...`);
+          } else if (apiRes.status === 401) {
+            setLiveError("Session expired — please sign in again (401).");
+          } else if (apiRes.status === 502 || apiRes.status === 503) {
+            setLiveError(`AI server unavailable (${apiRes.status}).`);
+          } else {
+            setLiveError(`Live detection error (${apiRes.status}).`);
+          }
+        }
+      } catch (e) {
+        if ((e as Error)?.name !== "AbortError" && liveActiveRef.current) {
+          console.error("Live detection error", e);
+          clearLiveCanvas();
+          setLiveError("Cannot reach AI backend — check connection.");
+          nextDelayMs = 3500;
+        }
+      }
+    }
+
+    // Schedule next poll ONLY after the current request finishes (no overlapping flood)
+    if (liveActiveRef.current) {
+      liveTimerRef.current = setTimeout(runLivePollCycle, nextDelayMs);
+    }
+  }, [clearLiveCanvas, drawLiveBoxes, lang]);
+
+  const startCamera = async () => {
+    const isSecure = typeof window === "undefined" ? true : window.isSecureContext;
+    const hasMediaDevices =
+      typeof navigator !== "undefined" && Boolean(navigator.mediaDevices?.getUserMedia);
+
+    // Fallback to native device camera input when opened over non-HTTPS LAN IP (e.g. http://192.168.x.x)
+    if (!hasMediaDevices || !isSecure) {
+      if (camRef.current) {
+        toast.info("Live camera requires HTTPS — opening native camera capture instead.");
+        camRef.current.value = "";
+        camRef.current.click();
+      } else {
+        toast.error("Live camera requires HTTPS or localhost.");
+      }
+      return;
+    }
+
+    setLiveError(null);
+    setLiveWeedCount(null);
+    try {
+      let stream: MediaStream;
+      try {
         stream = await navigator.mediaDevices.getUserMedia({
           video: { facingMode: { ideal: "environment" } },
         });
-      } catch (err) {
-        // Fallback to any available camera (useful for desktop webcams)
-        stream = await navigator.mediaDevices.getUserMedia({
-          video: true,
-        });
+      } catch {
+        stream = await navigator.mediaDevices.getUserMedia({ video: true });
       }
-      
+
       streamRef.current = stream;
-      if (videoRef.current) {
-        videoRef.current.srcObject = stream;
-      }
+      liveActiveRef.current = true;
+      setLiveStream(stream);
+      setIsLiveMode(true);
 
-      // Start polling
-      intervalRef.current = setInterval(async () => {
-        if (!videoRef.current) return;
-        const video = videoRef.current;
-        if (video.videoWidth === 0) return;
-
-        const canvas = document.createElement("canvas");
-        canvas.width = video.videoWidth;
-        canvas.height = video.videoHeight;
-        const ctx = canvas.getContext("2d");
-        if (!ctx) return;
-        ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-        
-        // compress image to send (Higher resolution for better detection)
-        const scale = Math.min(1, 800 / canvas.width);
-        const sendCanvas = document.createElement("canvas");
-        sendCanvas.width = canvas.width * scale;
-        sendCanvas.height = canvas.height * scale;
-        const sendCtx = sendCanvas.getContext("2d");
-        if (!sendCtx) return;
-        sendCtx.drawImage(canvas, 0, 0, sendCanvas.width, sendCanvas.height);
-        
-        const b64 = sendCanvas.toDataURL("image/jpeg", 0.9);
-        setLiveBase64(b64);
-        
-        // convert base64 to File
-        const res = await fetch(b64);
-        const blob = await res.blob();
-        const formData = new FormData();
-        formData.append("file", blob, "live.jpg");
-
-        try {
-          const apiRes = await fetch(`${API_BASE_URL}/api/detect?lang=${lang}`, { method: "POST", body: formData });
-          if (apiRes.ok) {
-            const data = await apiRes.json();
-            setLiveDetectionData(data);
-            drawLiveBoxes(data.boxes || [], video.videoWidth, video.videoHeight);
-          }
-        } catch (e) {
-          console.error("Live detection error", e);
-        }
-      }, 1000);
+      liveTimerRef.current = setTimeout(runLivePollCycle, 800);
     } catch (err) {
       console.error(err);
-      alert("Failed to open camera. Please check permissions.");
       setIsLiveMode(false);
+      setLiveStream(null);
+      if (camRef.current) {
+        toast.error("Live camera blocked — opening native photo capture instead.");
+        camRef.current.value = "";
+        camRef.current.click();
+      } else {
+        toast.error("Failed to open camera. Please check camera permissions.");
+      }
     }
   };
 
   const captureLiveAndAnalyze = async () => {
-    if (!liveBase64 || !liveDetectionData) {
-      alert("Waiting for AI detection to complete at least once...");
+    const frame = await captureVideoFrame();
+    const capturedDataUrl = frame?.dataUrl || liveBase64;
+    if (!frame || !capturedDataUrl) {
+      toast.error("Camera frame is not ready yet. Please wait a moment.");
       return;
     }
+
     stopCamera();
     setProcessing(true);
-    
-    // Simulate steps since we already have data
-    for (let i = 0; i < 5; i++) {
-      setStep(i);
-      await new Promise((r) => setTimeout(r, 200));
+    setStep(0);
+
+    try {
+      const formData = new FormData();
+      formData.append("file", frame.blob, "capture.jpg");
+      setStep(1);
+
+      const headers = await buildAuthHeaders();
+      setStep(2);
+
+      // Full analysis including Gemini species ID & herbicide recommendation
+      const response = await fetch(`${API_BASE_URL}/api/detect?lang=${lang}`, {
+        method: "POST",
+        headers,
+        body: formData,
+      });
+
+      if (!response.ok) {
+        const errBody = await response.json().catch(() => null);
+        throw new Error(errBody?.detail || `Analysis failed (${response.status})`);
+      }
+
+      setStep(3);
+      const data: DetectApiResponse = await response.json();
+      setStep(4);
+
+      const rec = buildRecordFromApi(data, capturedDataUrl, gpsCoords, lang);
+      if (!setCurrentDetection(rec)) {
+        toast.warning("Session storage is full; please save your record promptly.");
+      }
+      navigate({ to: "/detection-result" });
+    } catch (error) {
+      console.error(error);
+      toast.error(
+        (error as Error)?.message ||
+          "Failed to connect to the AI model. If the server is waking up, please retry in a few seconds.",
+      );
+      setProcessing(false);
+      setStep(0);
     }
-    
-    const boxes = liveDetectionData.boxes || [];
-    const detectedName = boxes.length > 0 ? boxes[0].class_name : "Unknown Weed";
-    const now = new Date();
-    const data = liveDetectionData;
-    const rec: DetectionRecord = {
-      id: `rec_${Date.now()}`,
-      date: now.toISOString().slice(0, 10),
-      time: now.toTimeString().slice(0, 5),
-      location: { name: gpsCoords.name, lat: gpsCoords.lat, lng: gpsCoords.lng },
-      image: liveBase64,
-      weedId: detectedName.toLowerCase().replace(/\s+/g, '-'),
-      weedName: detectedName,
-      scientificName: data.scientific_name || data.gemini_data?.scientific || "",
-      activeIngredient: data.active_ingredient || data.gemini_data?.herbicide?.activeIngredient || "",
-      density: data.severity_level as "Low" | "Medium" | "High",
-      confidence: data.confidence,
-      detectedCount: data.detected_weeds,
-      coverage: Math.min(100, data.detected_weeds * 2 + 10),
-      fieldArea: 2,
-      areaUnit: "Acre",
-      boundingBoxes: data.boxes || [],
-      geminiData: data.gemini_data,
-    };
-    setCurrentDetection(rec);
-    navigate({ to: "/detection-result" });
   };
 
   const steps = [
@@ -281,83 +576,67 @@ function ScanPage() {
   const analyze = async () => {
     if (!preview || !file) return;
     setProcessing(true);
-    
-    // Fast initial steps
-    for (let i = 0; i < 3; i++) {
-      setStep(i);
-      await new Promise((r) => setTimeout(r, 400));
-    }
+    setStep(0);
 
-    // Ensure base64 is ready (fallback if it didn't finish in handleFile)
+    // Ensure compressed base64 is ready
     let finalBase64 = base64Img;
     if (!finalBase64) {
-      finalBase64 = await new Promise((resolve) => {
+      finalBase64 = await new Promise<string>((resolve, reject) => {
         const reader = new FileReader();
         reader.onload = (e) => {
           const img = new Image();
           img.onload = () => {
             const canvas = document.createElement("canvas");
             const scale = Math.min(1, 800 / img.width);
-            canvas.width = img.width * scale;
-            canvas.height = img.height * scale;
+            canvas.width = Math.round(img.width * scale);
+            canvas.height = Math.round(img.height * scale);
             const ctx = canvas.getContext("2d");
             if (ctx) ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-            resolve(canvas.toDataURL("image/jpeg", 0.9));
+            resolve(canvas.toDataURL("image/jpeg", 0.82));
           };
+          img.onerror = () => reject(new Error("Could not decode selected image."));
           img.src = e.target?.result as string;
         };
+        reader.onerror = () => reject(new Error("Could not read selected file."));
         reader.readAsDataURL(file);
-      }) as string;
+      });
       setBase64Img(finalBase64);
     }
 
     try {
+      setStep(1);
       const formData = new FormData();
       formData.append("file", file);
 
+      const headers = await buildAuthHeaders();
+      setStep(2);
+
       const response = await fetch(`${API_BASE_URL}/api/detect?lang=${lang}`, {
         method: "POST",
+        headers,
         body: formData,
       });
 
       if (!response.ok) {
-        throw new Error("Failed to analyze image.");
+        const errBody = await response.json().catch(() => null);
+        throw new Error(errBody?.detail || `Failed to analyze image (${response.status}).`);
       }
 
-      const data = await response.json();
-      
       setStep(3);
-      await new Promise((r) => setTimeout(r, 300));
+      const data: DetectApiResponse = await response.json();
       setStep(4);
-      await new Promise((r) => setTimeout(r, 300));
 
-      const boxes = data.boxes || [];
-      const detectedName = boxes.length > 0 ? boxes[0].class_name : "Unknown Weed";
-      const now = new Date();
-      const rec: DetectionRecord = {
-        id: `rec_${Date.now()}`,
-        date: now.toISOString().slice(0, 10),
-        time: now.toTimeString().slice(0, 5),
-        location: { name: gpsCoords.name, lat: gpsCoords.lat, lng: gpsCoords.lng },
-        image: finalBase64,
-        weedId: detectedName.toLowerCase().replace(/\s+/g, '-'),
-        weedName: detectedName,
-        scientificName: data.scientific_name || data.gemini_data?.scientific || "",
-        activeIngredient: data.active_ingredient || data.gemini_data?.herbicide?.activeIngredient || "",
-        density: data.severity_level as "Low" | "Medium" | "High",
-        confidence: data.confidence,
-        detectedCount: data.detected_weeds,
-        coverage: Math.min(100, data.detected_weeds * 2 + 10),
-        fieldArea: 2,
-        areaUnit: "Acre",
-        boundingBoxes: data.boxes || [],
-        geminiData: data.gemini_data,
-      };
-      setCurrentDetection(rec);
+      const rec = buildRecordFromApi(data, finalBase64, gpsCoords, lang);
+      if (!setCurrentDetection(rec)) {
+        toast.warning("Session storage is full; please save your record promptly.");
+      }
       navigate({ to: "/detection-result" });
     } catch (error) {
       console.error(error);
-      alert("Failed to connect to the AI model. If the Render backend is waking up, please wait 10-20 seconds and try again.");
+      toast.error(
+        (error as Error)?.message ||
+          "Failed to connect to the AI model. If the backend is waking up, please wait 10-20 seconds and try again.",
+      );
       setProcessing(false);
       setStep(0);
     }
@@ -380,7 +659,9 @@ function ScanPage() {
             {steps.map((s, i) => (
               <div key={s} className="flex items-center gap-2 text-sm">
                 {i < step ? (
-                  <div className="grid h-5 w-5 place-items-center rounded-full bg-success text-success-foreground">✓</div>
+                  <div className="grid h-5 w-5 place-items-center rounded-full bg-success text-success-foreground">
+                    ✓
+                  </div>
                 ) : i === step ? (
                   <Loader2 className="h-5 w-5 animate-spin text-primary" />
                 ) : (
@@ -397,6 +678,29 @@ function ScanPage() {
 
   return (
     <div className="mx-auto max-w-4xl space-y-6">
+      {/* Keep hidden file inputs mounted in all states so Retake always works */}
+      <input
+        ref={fileRef}
+        type="file"
+        accept="image/*"
+        className="hidden"
+        onChange={(e) => {
+          const picked = e.target.files?.[0];
+          if (picked) handleFile(picked);
+        }}
+      />
+      <input
+        ref={camRef}
+        type="file"
+        accept="image/*"
+        capture="environment"
+        className="hidden"
+        onChange={(e) => {
+          const picked = e.target.files?.[0];
+          if (picked) handleFile(picked);
+        }}
+      />
+
       <Card className="p-6">
         <div className="mb-4 flex items-start gap-3 rounded-xl bg-accent/50 p-3 text-sm">
           <Info className="mt-0.5 h-4 w-4 shrink-0 text-primary" />
@@ -415,57 +719,103 @@ function ScanPage() {
               />
               <canvas
                 ref={canvasRef}
-                className="pointer-events-none absolute left-0 top-0 h-full w-full object-contain"
+                className="pointer-events-none absolute left-0 top-0 h-full w-full"
               />
-              <Button size="icon" variant="secondary" className="absolute right-2 top-2 rounded-full shadow-soft" onClick={stopCamera}>
+              {liveError ? (
+                <div className="pointer-events-none absolute left-3 top-3 flex items-center gap-1.5 rounded-lg bg-destructive/90 px-3 py-1 text-xs font-medium text-destructive-foreground shadow backdrop-blur">
+                  <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                  <span>{liveError}</span>
+                </div>
+              ) : liveWeedCount !== null ? (
+                <div className="pointer-events-none absolute left-3 top-3 rounded-lg bg-black/70 px-3 py-1 text-xs font-medium text-white backdrop-blur">
+                  {liveWeedCount > 0
+                    ? `${liveWeedCount} weed(s) spotted`
+                    : "Scanning — no weeds yet"}
+                </div>
+              ) : (
+                <div className="pointer-events-none absolute left-3 top-3 rounded-lg bg-black/60 px-3 py-1 text-xs font-medium text-white backdrop-blur">
+                  Initializing live AI scan...
+                </div>
+              )}
+              <Button
+                size="icon"
+                variant="secondary"
+                className="absolute right-2 top-2 rounded-full shadow-soft"
+                onClick={stopCamera}
+                aria-label="Close camera"
+              >
                 <X className="h-4 w-4" />
               </Button>
             </div>
             <div className="flex justify-center gap-3">
               <Button size="lg" variant="outline" onClick={stopCamera}>
-                <StopCircle className="mr-2 h-5 w-5" />Cancel
+                <StopCircle className="mr-2 h-5 w-5" />
+                Cancel
               </Button>
-              <Button size="lg" onClick={captureLiveAndAnalyze} className="bg-gradient-primary shadow-elegant">
-                <Camera className="mr-2 h-5 w-5" />Capture & Analyze
+              <Button
+                size="lg"
+                onClick={captureLiveAndAnalyze}
+                className="bg-gradient-primary shadow-elegant"
+              >
+                <Camera className="mr-2 h-5 w-5" />
+                Capture &amp; Analyze
               </Button>
             </div>
           </div>
         ) : !preview ? (
           <>
             <div
-              onDragOver={(e) => { e.preventDefault(); setDragOver(true); }}
+              onDragOver={(e) => {
+                e.preventDefault();
+                setDragOver(true);
+              }}
               onDragLeave={() => setDragOver(false)}
               onDrop={onDrop}
               onClick={() => fileRef.current?.click()}
               className={`grid cursor-pointer place-items-center rounded-2xl border-2 border-dashed p-12 text-center transition-all ${
-                dragOver ? "border-primary bg-primary/5" : "border-border hover:border-primary/50 hover:bg-accent/30"
+                dragOver
+                  ? "border-primary bg-primary/5"
+                  : "border-border hover:border-primary/50 hover:bg-accent/30"
               }`}
             >
               <div className="grid h-16 w-16 place-items-center rounded-2xl bg-gradient-primary text-primary-foreground shadow-glow">
                 <ImagePlus className="h-8 w-8" />
               </div>
               <p className="mt-4 font-medium">{t("dragDrop")}</p>
-              <p className="mt-1 text-xs text-muted-foreground">JPG, PNG · Up to 10MB</p>
+              <p className="mt-1 text-xs text-muted-foreground">JPG, PNG, WEBP · Up to 10MB</p>
             </div>
 
             <div className="mt-4 grid gap-3 sm:grid-cols-2">
               <Button size="lg" variant="outline" onClick={startCamera} className="h-14">
-                <Camera className="mr-2 h-5 w-5" />{t("openCamera")}
+                <Camera className="mr-2 h-5 w-5" />
+                {t("openCamera")}
               </Button>
-              <Button size="lg" onClick={() => fileRef.current?.click()} className="h-14 bg-gradient-primary shadow-elegant">
-                <Upload className="mr-2 h-5 w-5" />{t("uploadImage")}
+              <Button
+                size="lg"
+                onClick={() => fileRef.current?.click()}
+                className="h-14 bg-gradient-primary shadow-elegant"
+              >
+                <Upload className="mr-2 h-5 w-5" />
+                {t("uploadImage")}
               </Button>
             </div>
-
-            <input ref={fileRef} type="file" accept="image/*" className="hidden" onChange={(e) => e.target.files?.[0] && handleFile(e.target.files[0])} />
-            <input ref={camRef} type="file" accept="image/*" capture="environment" className="hidden" onChange={(e) => e.target.files?.[0] && handleFile(e.target.files[0])} />
           </>
         ) : (
           <>
             <div className="flex justify-center">
               <div className="relative overflow-hidden rounded-2xl border shadow-sm">
-                <img src={preview} alt="preview" className="max-h-[420px] max-w-full object-contain" />
-                <Button size="icon" variant="secondary" className="absolute right-2 top-2 rounded-full shadow-soft" onClick={clear}>
+                <img
+                  src={preview}
+                  alt="preview"
+                  className="max-h-[420px] max-w-full object-contain"
+                />
+                <Button
+                  size="icon"
+                  variant="secondary"
+                  className="absolute right-2 top-2 rounded-full shadow-soft"
+                  onClick={clear}
+                  aria-label="Remove image"
+                >
                   <X className="h-4 w-4" />
                 </Button>
               </div>
@@ -473,14 +823,26 @@ function ScanPage() {
             <div className="mt-4 flex flex-wrap items-center justify-between gap-3">
               <div className="min-w-0 text-sm">
                 <div className="truncate font-medium">{file?.name || "Captured image"}</div>
-                <div className="text-xs text-muted-foreground">{file ? `${(file.size / 1024).toFixed(0)} KB` : ""}</div>
+                <div className="text-xs text-muted-foreground">
+                  {file ? `${(file.size / 1024).toFixed(0)} KB` : ""}
+                </div>
               </div>
               <div className="flex gap-2">
-                <Button variant="outline" onClick={() => fileRef.current?.click()}>
-                  <RefreshCw className="mr-2 h-4 w-4" />{t("retake")}
+                <Button
+                  variant="outline"
+                  onClick={() => {
+                    if (fileRef.current) {
+                      fileRef.current.value = "";
+                      fileRef.current.click();
+                    }
+                  }}
+                >
+                  <RefreshCw className="mr-2 h-4 w-4" />
+                  {t("retake")}
                 </Button>
                 <Button onClick={analyze} className="bg-gradient-primary shadow-elegant">
-                  <Sparkles className="mr-2 h-4 w-4" />{t("analyze")}
+                  <Sparkles className="mr-2 h-4 w-4" />
+                  {t("analyze")}
                 </Button>
               </div>
             </div>

@@ -1,6 +1,18 @@
 import { createFileRoute, Link } from "@tanstack/react-router";
 import { useEffect, useState } from "react";
-import { ScanLine, History, MapPin, Sparkles, Pill, Layers, TrendingUp, ArrowRight, ChevronRight } from "lucide-react";
+import {
+  ScanLine,
+  History,
+  MapPin,
+  Sparkles,
+  Pill,
+  Layers,
+  ArrowRight,
+  ChevronRight,
+  Loader2,
+  Inbox,
+} from "lucide-react";
+import { toast } from "sonner";
 import { RequireAuth } from "@/components/RequireAuth";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
@@ -25,27 +37,95 @@ export const Route = createFileRoute("/dashboard")({
   ),
 });
 
+const ACRES_PER_HECTARE = 2.47105;
+
 function DashboardPage() {
   const { user } = useAuth();
   const { t } = useI18n();
   const [records, setRecords] = useState<DetectionRecord[]>([]);
+  const [loadingRecords, setLoadingRecords] = useState(true);
 
   useEffect(() => {
+    let cancelled = false;
     if (user) {
-      getUserHistory(user.id).then(setRecords);
+      setLoadingRecords(true);
+      getUserHistory(user.id)
+        .then((data) => {
+          if (!cancelled) setRecords(data);
+        })
+        .catch((err) => {
+          console.error("Dashboard history load failed:", err);
+          if (!cancelled) toast.error("Could not load recent scan history.");
+        })
+        .finally(() => {
+          if (!cancelled) setLoadingRecords(false);
+        });
+    } else {
+      setLoadingRecords(false);
     }
+    return () => {
+      cancelled = true;
+    };
   }, [user]);
 
   const totalScans = records.length;
-  const weedsDetected = records.reduce((s, r) => s + r.detectedCount, 0);
-  const areasAnalyzed = records.reduce((s, r) => s + (r.areaUnit === "Acre" ? r.fieldArea : r.fieldArea * 2.47), 0);
-  const recs = records.length;
+  const weedsDetected = records.reduce((s, r) => s + (r.detectedCount || 0), 0);
+  const areasAnalyzed = records.reduce(
+    (s, r) =>
+      s + (r.areaUnit === "Acre" ? r.fieldArea || 0 : (r.fieldArea || 0) * ACRES_PER_HECTARE),
+    0,
+  );
+  const recs = records.filter((r) => r.hasWeeds ?? r.detectedCount > 0).length;
+  const highDensityCount = records.filter(
+    (r) => r.density === "High" && r.detectedCount > 0,
+  ).length;
+
+  const validMapPins = records
+    .filter(
+      (r) =>
+        r.location &&
+        Number.isFinite(r.location.lat) &&
+        Number.isFinite(r.location.lng) &&
+        !(r.location.lat === 0 && r.location.lng === 0),
+    )
+    .map((r) => ({
+      lat: r.location.lat,
+      lng: r.location.lng,
+      label: r.weedName,
+    }));
 
   const stats = [
-    { label: t("totalScans"), value: totalScans.toString(), icon: ScanLine, tint: "from-emerald-500 to-teal-500" },
-    { label: t("weedsDetected"), value: weedsDetected.toString(), icon: Sparkles, tint: "from-lime-500 to-green-500" },
-    { label: t("herbicideRecs"), value: recs.toString(), icon: Pill, tint: "from-amber-500 to-orange-500" },
-    { label: t("areasAnalyzed"), value: `${areasAnalyzed.toFixed(1)} Ac`, icon: Layers, tint: "from-cyan-500 to-blue-500" },
+    {
+      label: t("totalScans"),
+      value: totalScans.toString(),
+      sub: totalScans > 0 ? "Saved field scans" : "No scans yet",
+      icon: ScanLine,
+      tint: "from-emerald-500 to-teal-500",
+    },
+    {
+      label: t("weedsDetected"),
+      value: weedsDetected.toString(),
+      sub:
+        highDensityCount > 0
+          ? `${highDensityCount} high-density alert(s)`
+          : "Total objects detected",
+      icon: Sparkles,
+      tint: "from-lime-500 to-green-500",
+    },
+    {
+      label: t("herbicideRecs"),
+      value: recs.toString(),
+      sub: recs > 0 ? "Treatment plans generated" : "Generated when weeds found",
+      icon: Pill,
+      tint: "from-amber-500 to-orange-500",
+    },
+    {
+      label: t("areasAnalyzed"),
+      value: `${areasAnalyzed.toFixed(1)} Ac`,
+      sub: `${validMapPins.length} geotagged scan(s)`,
+      icon: Layers,
+      tint: "from-cyan-500 to-blue-500",
+    },
   ];
 
   return (
@@ -56,17 +136,30 @@ function DashboardPage() {
         <div className="absolute -bottom-20 -left-10 h-52 w-52 rounded-full bg-white/10 blur-3xl" />
         <div className="relative grid gap-6 lg:grid-cols-[1fr_auto] lg:items-center">
           <div className="space-y-3">
-            <Badge className="bg-white/20 text-primary-foreground border-0 backdrop-blur">AI · v2.4</Badge>
+            <Badge className="border-0 bg-white/20 text-primary-foreground backdrop-blur">
+              AI · AgriScan
+            </Badge>
             <h1 className="text-2xl font-bold sm:text-3xl lg:text-4xl">
               {t("welcomeBack")}, {user?.name} 👋
             </h1>
             <p className="max-w-xl text-sm opacity-90 sm:text-base">{t("dashSubtitle")}</p>
             <div className="flex flex-wrap gap-3 pt-2">
               <Button asChild size="lg" variant="secondary" className="shadow-soft">
-                <Link to="/scan"><ScanLine className="mr-2 h-4 w-4" />{t("scanWeeds")}</Link>
+                <Link to="/scan">
+                  <ScanLine className="mr-2 h-4 w-4" />
+                  {t("scanWeeds")}
+                </Link>
               </Button>
-              <Button asChild size="lg" variant="ghost" className="border border-white/30 bg-white/10 text-primary-foreground hover:bg-white/20 hover:text-primary-foreground">
-                <Link to="/history"><History className="mr-2 h-4 w-4" />{t("viewHistory")}</Link>
+              <Button
+                asChild
+                size="lg"
+                variant="ghost"
+                className="border border-white/30 bg-white/10 text-primary-foreground hover:bg-white/20 hover:text-primary-foreground"
+              >
+                <Link to="/history">
+                  <History className="mr-2 h-4 w-4" />
+                  {t("viewHistory")}
+                </Link>
               </Button>
             </div>
           </div>
@@ -83,19 +176,22 @@ function DashboardPage() {
         {stats.map((s) => {
           const Icon = s.icon;
           return (
-            <Card key={s.label} className="relative overflow-hidden border-0 bg-gradient-card p-5 shadow-soft transition-transform hover:-translate-y-0.5">
+            <Card
+              key={s.label}
+              className="relative overflow-hidden border-0 bg-gradient-card p-5 shadow-soft transition-transform hover:-translate-y-0.5"
+            >
               <div className="flex items-center justify-between">
                 <div>
                   <div className="text-xs font-medium text-muted-foreground">{s.label}</div>
                   <div className="mt-1 text-2xl font-bold">{s.value}</div>
                 </div>
-                <div className={`grid h-11 w-11 place-items-center rounded-xl bg-gradient-to-br ${s.tint} text-white shadow-glow`}>
+                <div
+                  className={`grid h-11 w-11 place-items-center rounded-xl bg-gradient-to-br ${s.tint} text-white shadow-glow`}
+                >
                   <Icon className="h-5 w-5" />
                 </div>
               </div>
-              <div className="mt-3 flex items-center gap-1 text-xs text-success">
-                <TrendingUp className="h-3 w-3" /> +12% this week
-              </div>
+              <div className="mt-3 text-xs text-muted-foreground">{s.sub}</div>
             </Card>
           );
         })}
@@ -106,53 +202,81 @@ function DashboardPage() {
         <Card className="p-5 xl:col-span-2">
           <div className="mb-4 flex items-center justify-between">
             <h2 className="text-lg font-semibold">{t("recentActivity")}</h2>
-            <Link to="/history" className="flex items-center gap-1 text-sm text-primary hover:underline">
+            <Link
+              to="/history"
+              className="flex items-center gap-1 text-sm text-primary hover:underline"
+            >
               {t("viewHistory")} <ChevronRight className="h-4 w-4" />
             </Link>
           </div>
-          <div className="space-y-3">
-            {records.slice(0, 4).map((r) => (
-              <Link
-                key={r.id}
-                to="/history/$id"
-                params={{ id: r.id }}
-                className="group grid grid-cols-[64px_1fr_auto] items-center gap-4 rounded-xl border bg-card p-3 transition-all hover:border-primary/40 hover:shadow-soft"
-              >
-                <img src={r.image} alt={r.weedName} className="h-16 w-16 rounded-lg object-cover" />
-                <div className="min-w-0">
-                  <div className="flex items-center gap-2">
-                    <span className="truncate font-semibold">{r.weedName}</span>
-                    <DensityBadge d={r.density} />
+          {loadingRecords ? (
+            <div className="flex flex-col items-center justify-center gap-2 py-12 text-muted-foreground">
+              <Loader2 className="h-6 w-6 animate-spin text-primary" />
+              <span className="text-sm">Loading recent scans...</span>
+            </div>
+          ) : records.length === 0 ? (
+            <div className="flex flex-col items-center justify-center gap-3 rounded-xl border border-dashed py-12 text-center">
+              <Inbox className="h-10 w-10 text-muted-foreground/60" />
+              <div>
+                <p className="font-medium">{t("noRecords")}</p>
+                <p className="text-xs text-muted-foreground">
+                  Upload or capture a field photo to start tracking weeds.
+                </p>
+              </div>
+              <Button asChild size="sm" className="bg-gradient-primary">
+                <Link to="/scan">
+                  <ScanLine className="mr-2 h-4 w-4" />
+                  {t("scanWeeds")}
+                </Link>
+              </Button>
+            </div>
+          ) : (
+            <div className="space-y-3">
+              {records.slice(0, 4).map((r) => (
+                <Link
+                  key={r.id}
+                  to="/history/$id"
+                  params={{ id: r.id }}
+                  className="group grid grid-cols-[64px_1fr_auto] items-center gap-4 rounded-xl border bg-card p-3 transition-all hover:border-primary/40 hover:shadow-soft"
+                >
+                  <img
+                    src={r.image}
+                    alt={r.weedName}
+                    className="h-16 w-16 rounded-lg object-cover"
+                  />
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2">
+                      <span className="truncate font-semibold">{r.weedName}</span>
+                      <DensityBadge d={r.density} />
+                    </div>
+                    <div className="mt-1 flex items-center gap-3 text-xs text-muted-foreground">
+                      <span>
+                        {r.date} · {r.time}
+                      </span>
+                      <span className="hidden sm:inline">·</span>
+                      <span className="hidden items-center gap-1 sm:flex">
+                        <MapPin className="h-3 w-3" />
+                        {r.location?.name || "Unknown location"}
+                      </span>
+                    </div>
                   </div>
-                  <div className="mt-1 flex items-center gap-3 text-xs text-muted-foreground">
-                    <span>{r.date} · {r.time}</span>
-                    <span className="hidden sm:inline">·</span>
-                    <span className="hidden items-center gap-1 sm:flex"><MapPin className="h-3 w-3" />{r.location.name}</span>
-                  </div>
-                </div>
-                <ArrowRight className="h-4 w-4 text-muted-foreground transition-transform group-hover:translate-x-1" />
-              </Link>
-            ))}
-          </div>
+                  <ArrowRight className="h-4 w-4 text-muted-foreground transition-transform group-hover:translate-x-1" />
+                </Link>
+              ))}
+            </div>
+          )}
         </Card>
 
         <div className="space-y-6">
           <Card className="overflow-hidden p-0">
-            <div className="border-b p-5 flex items-center justify-between">
+            <div className="flex items-center justify-between border-b p-5">
               <h2 className="text-lg font-semibold">{t("locations")}</h2>
               <span className="flex items-center gap-1 text-xs text-muted-foreground">
                 <MapPin className="h-3 w-3" /> Live GPS
               </span>
             </div>
             <div className="aspect-square overflow-hidden">
-              <LiveMap
-                height="100%"
-                pins={records.map((r) => ({
-                  lat: r.location.lat,
-                  lng: r.location.lng,
-                  label: r.weedName,
-                }))}
-              />
+              <LiveMap height="100%" pins={validMapPins} />
             </div>
           </Card>
 
@@ -162,7 +286,10 @@ function DashboardPage() {
               <div className="text-lg font-bold">{t("quickAction")}</div>
               <p className="text-sm opacity-90">Snap a photo and let AI do the rest.</p>
               <Button asChild size="lg" variant="secondary" className="shadow-soft">
-                <Link to="/scan"><ScanLine className="mr-2 h-4 w-4" />{t("quickActionCta")}</Link>
+                <Link to="/scan">
+                  <ScanLine className="mr-2 h-4 w-4" />
+                  {t("quickActionCta")}
+                </Link>
               </Button>
             </div>
           </Card>
@@ -178,5 +305,9 @@ export function DensityBadge({ d }: { d: "Low" | "Medium" | "High" }) {
     Medium: "bg-warning/15 text-warning border-warning/30",
     High: "bg-destructive/15 text-destructive border-destructive/30",
   } as const;
-  return <Badge variant="outline" className={`${map[d]} font-medium`}>{d}</Badge>;
+  return (
+    <Badge variant="outline" className={`${map[d] ?? map.Low} font-medium`}>
+      {d}
+    </Badge>
+  );
 }

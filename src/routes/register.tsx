@@ -1,4 +1,4 @@
-import { createFileRoute, Link, useNavigate } from "@tanstack/react-router";
+import { createFileRoute, Link } from "@tanstack/react-router";
 import { useState } from "react";
 import { Leaf, Mail, Lock, User, Eye, EyeOff, Loader2 } from "lucide-react";
 import { toast } from "sonner";
@@ -7,7 +7,14 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { useAuth } from "@/lib/auth";
 import { useI18n, type Lang } from "@/lib/i18n";
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
+import { getFirebaseErrorMessage } from "@/lib/firebaseErrors";
 
 export const Route = createFileRoute("/register")({
   head: () => ({
@@ -22,7 +29,6 @@ export const Route = createFileRoute("/register")({
 function Register() {
   const { register } = useAuth();
   const { t, lang, setLang } = useI18n();
-  const navigate = useNavigate();
   const [name, setName] = useState("");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
@@ -32,17 +38,15 @@ function Register() {
 
   const onSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!name || !email || !password) return toast.error("Please fill in all fields");
+    if (!name.trim() || !email.trim() || !password) return toast.error("Please fill in all fields");
     if (password.length < 6) return toast.error("Password must be at least 6 characters");
     if (password !== confirm) return toast.error("Passwords do not match");
     setLoading(true);
     try {
-      await register(name, email, password);
+      await register(name.trim(), email.trim(), password, lang);
       toast.success("Account created");
-      // AuthGuard will automatically redirect to dashboard when user state updates
-    } catch (error: any) {
-      const msg = import("../lib/firebaseErrors").then(m => m.getFirebaseErrorMessage(error));
-      msg.then(m => toast.error(m));
+    } catch (error: unknown) {
+      toast.error(getFirebaseErrorMessage(error));
     } finally {
       setLoading(false);
     }
@@ -60,7 +64,9 @@ function Register() {
               <span className="font-bold">{t("appName")}</span>
             </div>
             <Select value={lang} onValueChange={(v) => setLang(v as Lang)}>
-              <SelectTrigger className="ml-auto w-32"><SelectValue /></SelectTrigger>
+              <SelectTrigger className="ml-auto w-32">
+                <SelectValue />
+              </SelectTrigger>
               <SelectContent>
                 <SelectItem value="en">English</SelectItem>
                 <SelectItem value="my">မြန်မာ</SelectItem>
@@ -78,14 +84,25 @@ function Register() {
               <Label htmlFor="name">{t("fullName")}</Label>
               <div className="relative">
                 <User className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
-                <Input id="name" className="pl-9" value={name} onChange={(e) => setName(e.target.value)} />
+                <Input
+                  id="name"
+                  className="pl-9"
+                  value={name}
+                  onChange={(e) => setName(e.target.value)}
+                />
               </div>
             </div>
             <div className="space-y-2">
               <Label htmlFor="email">{t("email")}</Label>
               <div className="relative">
                 <Mail className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
-                <Input id="email" type="email" className="pl-9" value={email} onChange={(e) => setEmail(e.target.value)} />
+                <Input
+                  id="email"
+                  type="email"
+                  className="pl-9"
+                  value={email}
+                  onChange={(e) => setEmail(e.target.value)}
+                />
               </div>
             </div>
             <div className="grid gap-4 sm:grid-cols-2">
@@ -93,8 +110,18 @@ function Register() {
                 <Label htmlFor="pw">{t("password")}</Label>
                 <div className="relative">
                   <Lock className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
-                  <Input id="pw" type={showPw ? "text" : "password"} className="pl-9 pr-9" value={password} onChange={(e) => setPassword(e.target.value)} />
-                  <button type="button" onClick={() => setShowPw((s) => !s)} className="absolute right-3 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground">
+                  <Input
+                    id="pw"
+                    type={showPw ? "text" : "password"}
+                    className="pl-9 pr-9"
+                    value={password}
+                    onChange={(e) => setPassword(e.target.value)}
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowPw((s) => !s)}
+                    className="absolute right-3 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground"
+                  >
                     {showPw ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
                   </button>
                 </div>
@@ -103,21 +130,34 @@ function Register() {
                 <Label htmlFor="cf">{t("confirmPassword")}</Label>
                 <div className="relative">
                   <Lock className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
-                  <Input id="cf" type={showPw ? "text" : "password"} className="pl-9" value={confirm} onChange={(e) => setConfirm(e.target.value)} />
+                  <Input
+                    id="cf"
+                    type={showPw ? "text" : "password"}
+                    className="pl-9"
+                    value={confirm}
+                    onChange={(e) => setConfirm(e.target.value)}
+                  />
                 </div>
               </div>
             </div>
             <div className="space-y-2">
               <Label>{t("preferredLanguage")}</Label>
               <Select value={lang} onValueChange={(v) => setLang(v as Lang)}>
-                <SelectTrigger><SelectValue /></SelectTrigger>
+                <SelectTrigger>
+                  <SelectValue />
+                </SelectTrigger>
                 <SelectContent>
                   <SelectItem value="en">English</SelectItem>
                   <SelectItem value="my">မြန်မာ</SelectItem>
                 </SelectContent>
               </Select>
             </div>
-            <Button type="submit" size="lg" className="w-full bg-gradient-primary shadow-elegant" disabled={loading}>
+            <Button
+              type="submit"
+              size="lg"
+              className="w-full bg-gradient-primary shadow-elegant"
+              disabled={loading}
+            >
               {loading ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : null}
               {t("signUp")}
             </Button>
@@ -125,7 +165,9 @@ function Register() {
 
           <p className="text-center text-sm text-muted-foreground">
             {t("haveAccount")}{" "}
-            <Link to="/login" className="font-medium text-primary hover:underline">{t("login")}</Link>
+            <Link to="/login" className="font-medium text-primary hover:underline">
+              {t("login")}
+            </Link>
           </p>
         </div>
       </div>
@@ -133,7 +175,8 @@ function Register() {
         <div className="relative flex h-full flex-col justify-center p-12 text-primary-foreground">
           <h2 className="text-4xl font-bold leading-tight">Join thousands of smart farmers.</h2>
           <p className="mt-4 max-w-md text-lg opacity-90">
-            Precision weed detection, herbicide recommendations, and dosage calculations — right in your pocket.
+            Precision weed detection, herbicide recommendations, and dosage calculations — right in
+            your pocket.
           </p>
         </div>
       </div>

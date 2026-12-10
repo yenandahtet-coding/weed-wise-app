@@ -9,7 +9,8 @@
     "build:dev": "vite build --mode development",
     "preview": "vite preview",
     "lint": "eslint .",
-    "format": "prettier --write ."
+    "format": "prettier --write .",
+    "test": "node --experimental-strip-types --test src/data/mock.test.ts src/lib/firebaseErrors.test.ts"
   },
   "dependencies": {
     "@hookform/resolvers": "^5.2.2",

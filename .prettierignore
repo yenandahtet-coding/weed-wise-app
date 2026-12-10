@@ -1,7 +1,13 @@
 node_modules
 dist
+build
 .output
 .vinxi
+.wrangler
+.tanstack
+coverage
+backend
+public
 pnpm-lock.yaml
 package-lock.json
 bun.lock
